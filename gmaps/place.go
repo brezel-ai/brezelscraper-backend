@@ -221,6 +221,36 @@ func applyPerPlaceImageCap(entry *Entry, limit int) {
 	}
 }
 
+// applyReviewsCap enforces the per-place review cap, mirroring
+// applyPerPlaceImageCap.
+//
+// EntryFromJSON fills entry.UserReviews from the place payload for every place
+// it parses, with no knowledge of the job's configuration, so ReviewsMax has to
+// be applied here. It is both the toggle and the cap:
+//
+//   - ReviewsMax == 0 → reviews are switched off for this job. Store an empty
+//     slice rather than nil so the user_reviews column stays `[]` and does not
+//     regress to `null`.
+//   - len(UserReviews) > ReviewsMax → truncate to the cap.
+//
+// Reviews are a billed dimension — billing/service.go charges the "review"
+// event per stored review — so a place must never persist more than the job
+// asked for. Idempotent.
+func applyReviewsCap(entry *Entry, limit int) {
+	if entry == nil {
+		return
+	}
+	if limit <= 0 {
+		entry.UserReviews = []Review{}
+		return
+	}
+	if len(entry.UserReviews) > limit {
+		// Clone for the same reason as the image cap: drop the tail's
+		// backing array instead of merely reslicing it.
+		entry.UserReviews = slices.Clone(entry.UserReviews[:limit])
+	}
+}
+
 // remainingImageBudget returns 0 when the JSON-payload images have already
 // met or overshot the per-place cap; otherwise returns the number of slots
 // left for the browser extractor to fill. Saturating subtraction; never
@@ -445,6 +475,11 @@ func (j *PlaceJob) Process(ctx context.Context, resp *scrapemate.Response) (any,
 			entry.AddExtraReviews(ctx, j, allReviewsRaw.pages)
 		}
 	}()
+
+	// Applied after BOTH review sources — the payload parse inside
+	// EntryFromJSON and any RPC pages merged just above — so the stored
+	// (and billed) count can never exceed what the job requested.
+	applyReviewsCap(&entry, j.ReviewsMax)
 
 	// CRITICAL FIX: Always write the place entry to database FIRST, even if we're going to extract emails
 	// This ensures we don't lose place data if email extraction fails

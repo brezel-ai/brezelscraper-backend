@@ -591,9 +591,30 @@ func EntryFromJSON(raw []byte, reviewCountOnly ...bool) (entry Entry, err error)
 		5: int(getNthElementAndCast[float64](darray, 175, 3, 4)),
 	}
 
-	entry.UserReviews = []Review{}
+	entry.UserReviews = reviewsFromPayload(darray)
 
 	return entry, nil
+}
+
+// reviewsFromPayload extracts the reviews Google ships inside the place-detail
+// payload.
+//
+// Until Sept 2026 review text came exclusively from the /maps/rpc/listugcposts
+// endpoint (see extractReviews). That endpoint now answers HTTP 403 to the very
+// request shape Google's own web client used, and Maps no longer calls it at
+// all — the reviews it renders come from this payload and it sorts them
+// client-side with no network request. Verified against live place pages on
+// 2026-09-14.
+//
+// The per-review element shape is unchanged, so parseReviews is reused as-is;
+// only the location of the review list differs (here darray[175][9][0][0],
+// versus index 2 of the RPC response body).
+//
+// Note this yields only the ~8 reviews Maps renders on the place page, not the
+// place's full review history — PlaceJob.ReviewsMax can cap that number down
+// but cannot raise it.
+func reviewsFromPayload(darray []any) []Review {
+	return parseReviews(getNthElementAndCast[[]any](darray, 175, 9, 0, 0))
 }
 
 func parseReviews(reviewsI []any) []Review {
@@ -602,25 +623,28 @@ func parseReviews(reviewsI []any) []Review {
 	for i := range reviewsI {
 		el := getNthElementAndCast[[]any](reviewsI, i, 0)
 
-		time := getNthElementAndCast[[]any](el, 2, 2, 0, 1, 21, 6, 8)
-
 		profilePic, err := decodeURL(getNthElementAndCast[string](el, 1, 4, 5, 1))
 		if err != nil {
 			profilePic = ""
 		}
 
+		// Relative age string as Maps renders it ("a week ago", "Edited 4
+		// months ago"). The payload carries no absolute timestamp for a
+		// review: the old el[2][2][0][1][21][6][8] date triple is gone, and a
+		// full walk of a review element turns up no epoch value. el[1][6] was
+		// populated on every review observed across places; el[3][3] holds the
+		// same string but is sometimes nil, so it is only a fallback.
+		when := getNthElementAndCast[string](el, 1, 6)
+		if when == "" {
+			when = getNthElementAndCast[string](el, 3, 3)
+		}
+
 		review := Review{
 			Name:           getNthElementAndCast[string](el, 1, 4, 5, 0),
 			ProfilePicture: profilePic,
-			When: func() string {
-				if len(time) < 3 {
-					return ""
-				}
-
-				return fmt.Sprintf("%v-%v-%v", time[0], time[1], time[2])
-			}(),
-			Rating:      int(getNthElementAndCast[float64](el, 2, 0, 0)),
-			Description: getNthElementAndCast[string](el, 2, 15, 0, 0),
+			When:           when,
+			Rating:         int(getNthElementAndCast[float64](el, 2, 0, 0)),
+			Description:    getNthElementAndCast[string](el, 2, 15, 0, 0),
 		}
 
 		if review.Name == "" {
@@ -631,9 +655,26 @@ func parseReviews(reviewsI []any) []Review {
 
 		for j := range optsI {
 			val := getNthElementAndCast[string](optsI, j)
-			if val != "" {
-				review.Images = append(review.Images, val[2:])
+			// len > 2, not != "": the slice below drops a two-character
+			// prefix ("//") and would panic on a shorter string. Previously
+			// unreachable because this path only ran on RPC bodies; real
+			// payloads now reach it on every place.
+			if len(val) <= 2 {
+				continue
 			}
+
+			// In the current payload this slot yields abuse-report links
+			// (//www.google.com/local/content/rap/report?postId=...) rather
+			// than photos, so every candidate is checked and anything that is
+			// not a Google image URL is dropped. An empty Images list is the
+			// correct result for a review without photos; a report link is
+			// not.
+			img := val[2:]
+			if !isValidImageURL(img) {
+				continue
+			}
+
+			review.Images = append(review.Images, img)
 		}
 
 		ans = append(ans, review)
