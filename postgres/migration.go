@@ -13,7 +13,7 @@ import (
 
 	"github.com/golang-migrate/migrate/v4"
 	"github.com/golang-migrate/migrate/v4/database/postgres"
-	_ "github.com/golang-migrate/migrate/v4/source/file"
+	"github.com/golang-migrate/migrate/v4/source/iofs"
 )
 
 /*
@@ -191,9 +191,20 @@ func (m *MigrationRunner) createMigrator(ctx context.Context, migrationsDir stri
 		return nil, fmt.Errorf("failed to create migration driver: %w", err)
 	}
 
-	sourceURL := fmt.Sprintf("file://%s", migrationsDir)
-	migrator, err := migrate.NewWithDatabaseInstance(
-		sourceURL,
+	// Build the source from an fs.FS rather than a file:// URL. A Windows
+	// path ("C:\...") is not a valid URL authority — url.Parse reads the
+	// drive-letter colon as a port separator and fails with "invalid port".
+	// os.DirFS sidesteps URL parsing entirely and behaves identically on
+	// POSIX, so this is not a Windows-only branch.
+	sourceDriver, err := iofs.New(os.DirFS(migrationsDir), ".")
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to create migration source: %w", err)
+	}
+
+	migrator, err := migrate.NewWithInstance(
+		"iofs",
+		sourceDriver,
 		"postgres",
 		dbInstance,
 	)
